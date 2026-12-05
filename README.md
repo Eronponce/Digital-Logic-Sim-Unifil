@@ -49,7 +49,7 @@ Designed for institutions that want students to log in, complete a profile, and 
 > recria com o **mesmo email** no Supabase; no primeiro login o servidor religa
 > automaticamente os projetos antigos à conta nova (via `uid_aliases`).
 >
-> Ver `conexao-remota/ARQUITETURA.md` para o desenho completo da infraestrutura.
+> Desenho completo da infraestrutura: `docs/ARQUITETURA.md` do repo privado `eron-infra`.
 
 ---
 
