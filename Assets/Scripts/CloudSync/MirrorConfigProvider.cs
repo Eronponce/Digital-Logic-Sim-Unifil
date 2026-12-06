@@ -7,22 +7,21 @@ using UnityEngine;
 namespace DLS.CloudSync
 {
 	/// <summary>
-	/// Descobre a URL atual do servidor. Como o túnel Cloudflare é gratuito e sua
-	/// URL pode mudar, o app consulta um arquivo no GitHub (endereço permanente,
-	/// liberado em redes escolares) que sempre aponta para a URL de hoje. A URL é
-	/// cacheada em PlayerPrefs (uso normal = sem rede); re-descobre em falha.
-	/// Ao descobrir, atualiza CloudConfig.Effective* (Supabase + API compartilham
-	/// a mesma URL — o proxy no servidor separa /auth de /api).
+	/// Endereço do servidor. Desde a v2.3.2 ele é fixo (CloudConfig: https://api.eron.lol) e o
+	/// app NÃO consulta mais o GitHub ao abrir. O config.json do repo Eronponce/logisim-config
+	/// virou só reserva: depois de uma falha de conexão o app lê esse arquivo uma vez e, se ele
+	/// apontar para outro endereço, usa esse endereço até fechar. Assim o servidor pode mudar de
+	/// endereço numa emergência sem versão nova, e o uso normal não depende do GitHub (que limita
+	/// consultas sem login a 60 por hora por rede, o que estoura numa sala de aula).
 	/// </summary>
 	public static class MirrorConfigProvider
 	{
 		const string ConfigApiUrl = "https://api.github.com/repos/Eronponce/logisim-config/contents/config.json";
-		const string PrefKey = "logisim_base_url";
 
-		static string discovered;
+		static bool checkFallback;
 		static Task<string> inFlight;
 
-		/// <summary>URL base da API (após garantir a descoberta).</summary>
+		/// <summary>URL base da API.</summary>
 		public static async Task<string> GetBaseUrlAsync()
 		{
 			await EnsureDiscoveredAsync();
@@ -30,37 +29,33 @@ namespace DLS.CloudSync
 		}
 
 		/// <summary>
-		/// Garante que CloudConfig.Effective* aponte para a URL atual. Usa cache
-		/// local primeiro; busca no GitHub para atualizar. Chamada no boot e antes
-		/// de autenticar. Deduplica chamadas concorrentes.
+		/// Devolve o endereço em uso. No caso normal não usa a rede; só depois de
+		/// InvalidateCache() (falha de conexão) consulta o config.json de reserva no GitHub,
+		/// uma vez, deduplicando chamadas concorrentes.
 		/// </summary>
 		public static Task<string> EnsureDiscoveredAsync()
 		{
-			if (!string.IsNullOrEmpty(discovered))
+			if (!checkFallback)
 			{
-				return Task.FromResult(discovered);
+				return Task.FromResult(CloudConfig.EffectiveApiBaseUrl.TrimEnd('/'));
 			}
-			inFlight ??= DiscoverAsync();
+			if (inFlight == null || inFlight.IsCompleted)
+			{
+				inFlight = CheckFallbackAsync();
+			}
 			return inFlight;
 		}
 
-		/// <summary>Invalida o cache e força nova descoberta (chamado em falha).</summary>
+		/// <summary>O servidor não respondeu: a próxima EnsureDiscoveredAsync consulta a reserva.</summary>
 		public static void InvalidateCache()
 		{
-			discovered = null;
-			inFlight = null;
+			checkFallback = true;
 		}
 
 		/// <summary>
-		/// Roda `action` uma vez; se falhar por falha de conexão (UnityHttp lança
-		/// "Falha de conexão: ..." quando a requisição nem chega a receber resposta
-		/// — exatamente o caso de uma URL de túnel cacheada que morreu enquanto o
-		/// app ficava aberto), invalida o cache e busca a URL atual de novo ANTES de
-		/// tentar mais uma vez. Sem isto, login/carregar projeto ficavam presos pra
-		/// sempre numa URL morta — só a Outbox (retry de salvamento em 2º plano)
-		/// redescobria, e só quando o erro batia como "sem internet" (não como "URL
-		/// errada", que é o caso real de um túnel caído). Uma tentativa extra só,
-		/// nunca mais que isso — se a redescoberta não resolver, o erro propaga.
+		/// Roda `action`; se falhar por falha de conexão (UnityHttp lança "Falha de conexão: ..."
+		/// quando a requisição nem chega a receber resposta), consulta o endereço de reserva e
+		/// tenta mais uma vez. Uma tentativa extra só; se não resolver, o erro propaga.
 		/// </summary>
 		public static async Task<T> WithRediscoveryAsync<T>(Func<Task<T>> action)
 		{
@@ -76,16 +71,8 @@ namespace DLS.CloudSync
 			}
 		}
 
-		static async Task<string> DiscoverAsync()
+		static async Task<string> CheckFallbackAsync()
 		{
-			// 1. cache local — aplica de imediato para não bloquear o boot
-			string cached = PlayerPrefs.GetString(PrefKey, string.Empty);
-			if (!string.IsNullOrEmpty(cached))
-			{
-				Apply(cached);
-			}
-
-			// 2. busca a URL fresca no GitHub
 			try
 			{
 				var headers = new Dictionary<string, string>
@@ -99,24 +86,22 @@ namespace DLS.CloudSync
 				if (m.Success)
 				{
 					string url = m.Groups[1].Value.TrimEnd('/');
+					if (url != CloudConfig.EffectiveApiBaseUrl.TrimEnd('/'))
+					{
+						Debug.Log($"[MirrorConfig] servidor sem resposta; usando o endereço de reserva: {url}");
+					}
 					Apply(url);
-					discovered = url;
-					PlayerPrefs.SetString(PrefKey, url);
-					PlayerPrefs.Save();
-					Debug.Log($"[MirrorConfig] endpoint descoberto: {url}");
-					inFlight = null;
-					return url;
 				}
 			}
 			catch (Exception ex)
 			{
-				Debug.LogWarning($"[MirrorConfig] falha ao descobrir (usando cache/config): {ex.Message}");
+				Debug.LogWarning($"[MirrorConfig] reserva indisponível, mantendo {CloudConfig.EffectiveApiBaseUrl}: {ex.Message}");
 			}
-
-			inFlight = null;
-			// 3. fallback: cache, senão o valor de CloudConfig
-			discovered = !string.IsNullOrEmpty(cached) ? cached : CloudConfig.EffectiveApiBaseUrl.TrimEnd('/');
-			return discovered;
+			finally
+			{
+				checkFallback = false;
+			}
+			return CloudConfig.EffectiveApiBaseUrl.TrimEnd('/');
 		}
 
 		static void Apply(string url)
